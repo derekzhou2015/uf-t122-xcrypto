@@ -717,22 +717,276 @@ func nonceFromHeader(h http.Header) string {
 
 // linkHeader returns URI-Reference values of all Link headers
 // with relation-type rel.
-// See https://tools.ietf.org/html/rfc5988#section-5 for details.
+//
+// The field grammar is defined by RFC 8288 section 3:
+//
+//	Link       = #link-value
+//	link-value = "<" URI-Reference ">" *( OWS ";" OWS link-param )
+//	link-param = token BWS [ "=" BWS ( token / quoted-string ) ]
+//
+// A field value therefore carries a comma-separated list of links, and
+// RFC 7230 allows intermediaries to combine several Link field lines
+// into one such value. Commas and semicolons inside the angle-bracketed
+// URI-Reference or inside a quoted-string are literal characters, not
+// delimiters. Parameter names are case-insensitive, and optional
+// whitespace around ";" and "=" is insignificant. The rel value is a
+// whitespace-separated list of relation types, each matched
+// independently.
+//
+// linkHeader has no error return. Link values with incomplete syntax
+// are skipped while well-formed entries in the same field or response
+// are still returned. Values are returned in field appearance order and
+// duplicate targets are preserved rather than merged.
 func linkHeader(h http.Header, rel string) []string {
 	var links []string
 	for _, v := range h["Link"] {
-		parts := strings.Split(v, ";")
-		for _, p := range parts {
-			p = strings.TrimSpace(p)
-			if !strings.HasPrefix(p, "rel=") {
-				continue
+		p := linkValueParser{s: v}
+		for {
+			uri, matched, ok := p.next(rel)
+			if !ok {
+				break
 			}
-			if v := strings.Trim(p[4:], `"`); v == rel {
-				links = append(links, strings.Trim(parts[0], "<>"))
+			if matched {
+				links = append(links, uri)
 			}
 		}
 	}
 	return links
+}
+
+// linkValueParser scans one Link field value as a sequence of
+// link-value productions. It is a cursor rather than a
+// strings.Split because both "," and ";" can occur literally inside an
+// angle-bracketed URI-Reference or a quoted-string.
+type linkValueParser struct {
+	s   string
+	pos int
+}
+
+// next returns the next syntactically complete link-value, reporting
+// whether one of its rel parameters contains want among its
+// whitespace-separated relation types. Malformed entries are skipped
+// internally; ok is false only when no further complete link-value can
+// be read.
+func (p *linkValueParser) next(want string) (uri string, matched bool, ok bool) {
+	s := p.s
+	for {
+		p.skipOWS()
+		if p.pos >= len(s) {
+			return "", false, false
+		}
+		switch s[p.pos] {
+		case ',':
+			// Empty element of the #link-value list (RFC 7230 section 7).
+			p.pos++
+			continue
+		case '<':
+			// Start of a link-value.
+		default:
+			// An entry that does not begin with "<" has no
+			// URI-Reference; abandon it at the next list comma.
+			p.resyncToComma()
+			continue
+		}
+
+		// The URI-Reference is taken verbatim up to its closing ">".
+		// "," and ";" are legal URI characters (RFC 3986) and must not
+		// terminate either the target or the entry.
+		gt := strings.IndexByte(s[p.pos+1:], '>')
+		if gt < 0 {
+			// Unterminated URI-Reference: the remainder cannot be a
+			// valid link-value.
+			p.pos = len(s)
+			return "", false, false
+		}
+		end := p.pos + 1 + gt // index of ">"
+		target := s[p.pos+1 : end]
+
+		// A second "<" inside the brackets cannot be part of a valid
+		// URI-Reference. Treat the text before it as a broken entry and
+		// restart at that "<" so a following good link survives.
+		if lt := strings.IndexByte(target, '<'); lt >= 0 {
+			p.pos = p.pos + 1 + lt
+			continue
+		}
+		p.pos = end + 1
+
+		m, good := p.parseParams(want)
+		if !good {
+			// parseParams has resynchronized to the next list comma (or
+			// the end); let the outer loop skip the bad entry.
+			continue
+		}
+		return target, m, true
+	}
+}
+
+// parseParams parses the *( OWS ";" OWS link-param ) suffix of one
+// link-value. It stops at the top-level comma ending the entry. good is
+// false when a parameter is syntactically incomplete; in that case p is
+// resynchronized to the next top-level comma.
+func (p *linkValueParser) parseParams(want string) (matched bool, good bool) {
+	s := p.s
+	for {
+		p.skipOWS()
+		if p.pos >= len(s) || s[p.pos] == ',' {
+			return matched, true
+		}
+		if s[p.pos] != ';' {
+			// Expected a parameter separator but found something else.
+			p.resyncToComma()
+			return false, false
+		}
+		p.pos++ // consume ";"
+		p.skipOWS()
+
+		// A trailing ";" (or an empty segment before the list comma)
+		// carries no parameter and is tolerated.
+		if p.pos >= len(s) || s[p.pos] == ',' {
+			return matched, true
+		}
+
+		nameStart := p.pos
+		for p.pos < len(s) && isHTTPTokenChar(s[p.pos]) {
+			p.pos++
+		}
+		if p.pos == nameStart {
+			if p.pos < len(s) && s[p.pos] == ';' {
+				// Empty segment between two ";": let the next
+				// iteration consume this ";".
+				continue
+			}
+			p.resyncToComma() // malformed parameter name
+			return false, false
+		}
+		name := s[nameStart:p.pos]
+
+		p.skipOWS() // BWS before "="
+		var value string
+		if p.pos < len(s) && s[p.pos] == '=' {
+			p.pos++
+			p.skipOWS() // BWS after "="
+			if p.pos < len(s) && s[p.pos] == '"' {
+				v, ok := p.parseQuotedString()
+				if !ok {
+					p.resyncToComma()
+					return false, false
+				}
+				value = v
+			} else {
+				// Bare parameter value. Grammar restricts it to a token,
+				// but scan to the next ";" or list comma so that loose
+				// whitespace-separated rel values are still recognised.
+				valueStart := p.pos
+				for p.pos < len(s) && s[p.pos] != ';' && s[p.pos] != ',' {
+					p.pos++
+				}
+				value = strings.TrimSpace(s[valueStart:p.pos])
+			}
+		}
+
+		if strings.EqualFold(name, "rel") && relValueContains(value, want) {
+			matched = true
+		}
+	}
+}
+
+// parseQuotedString parses an RFC 7230 section 3.2.6 quoted-string
+// starting at p.pos, which must be '"'. It returns the decoded value:
+// quoted-pair escapes lose their backslash and every other octet is
+// taken literally. ok is false if the closing quote is missing or a
+// quoted-pair is left dangling.
+func (p *linkValueParser) parseQuotedString() (string, bool) {
+	s := p.s
+	p.pos++ // consume opening DQUOTE
+	var b strings.Builder
+	for p.pos < len(s) {
+		switch c := s[p.pos]; {
+		case c == '"':
+			p.pos++ // consume closing DQUOTE
+			return b.String(), true
+		case c == '\\':
+			p.pos++ // consume backslash
+			if p.pos >= len(s) {
+				return "", false
+			}
+			b.WriteByte(s[p.pos]) // quoted-pair: escaped octet is literal
+			p.pos++
+		default:
+			b.WriteByte(c)
+			p.pos++
+		}
+	}
+	return "", false // unterminated quoted-string
+}
+
+// skipOWS advances over optional whitespace (SP / HTAB, RFC 7230).
+func (p *linkValueParser) skipOWS() {
+	for p.pos < len(p.s) && (p.s[p.pos] == ' ' || p.s[p.pos] == '\t') {
+		p.pos++
+	}
+}
+
+// resyncToComma advances p.pos to the next comma that is not inside a
+// quoted-string, leaving the comma unconsumed. It is the recovery path
+// for malformed entries.
+func (p *linkValueParser) resyncToComma() {
+	inQuote := false
+	for p.pos < len(p.s) {
+		c := p.s[p.pos]
+		if inQuote {
+			switch c {
+			case '\\':
+				p.pos++
+				if p.pos < len(p.s) {
+					p.pos++
+				}
+				continue
+			case '"':
+				inQuote = false
+			}
+			p.pos++
+			continue
+		}
+		switch c {
+		case '"':
+			inQuote = true
+		case ',':
+			return
+		}
+		p.pos++
+	}
+}
+
+// relValueContains reports whether want is one of the whitespace
+// separated relation types in a rel parameter value. Registered
+// relation types are compared case-insensitively per RFC 8288
+// section 2.1.1.
+func relValueContains(value, want string) bool {
+	if want == "" {
+		return false
+	}
+	for _, rt := range strings.Fields(value) {
+		if strings.EqualFold(rt, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHTTPTokenChar reports whether c is a tchar per RFC 7230 section
+// 3.2.6.
+func isHTTPTokenChar(c byte) bool {
+	switch {
+	case 'a' <= c && c <= 'z', 'A' <= c && c <= 'Z', '0' <= c && c <= '9':
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.',
+		'^', '_', '`', '|', '~':
+		return true
+	}
+	return false
 }
 
 // keyAuth generates a key authorization string for a given token.
